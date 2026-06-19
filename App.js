@@ -478,9 +478,7 @@ function SignalBox({ t, pred, snap, accountUsd, riskPct, leverage }) {
 }
 
 export default function App() {
-  // ─── CONFIG ──────────────────────────────────────────────────────
-  const REFRESH_INTERVAL = 30000; // auto-refresh every 30 seconds
-  // ─────────────────────────────────────────────────────────────────
+  const REFRESH_INTERVAL = 30000; // candle data refresh every 30s
 
   const systemDark = useSystemDark();
   const [themeMode, setThemeMode] = useState(() => localStorage.getItem("scalp_theme") || "dark");
@@ -505,26 +503,29 @@ export default function App() {
   const [nextRefresh, setNextRefresh] = useState(REFRESH_INTERVAL / 1000);
   const autoRef = useRef(null);
   const countdownRef = useRef(null);
-  const runningRef = useRef(false);
+  const loadingRef = useRef(false);
+  const snapsRef = useRef({});
+  const rulePredRef = useRef(null);
 
   useEffect(() => { localStorage.setItem("scalp_theme", themeMode); }, [themeMode]);
   useEffect(() => { localStorage.setItem("scalp_or_key", apiKey); }, [apiKey]);
   useEffect(() => { localStorage.setItem("scalp_or_model", model); }, [model]);
 
-  // Core: load market data then immediately run AI
-  const loadAndAnalyze = useCallback(async () => {
-    if (runningRef.current) return; // prevent overlap
-    runningRef.current = true;
+  // ── LOAD CANDLE + MARKET DATA (no AI) ───────────────────────────
+  const loadData = useCallback(async () => {
+    if (loadingRef.current) return;
+    loadingRef.current = true;
     setLoading(true);
     setErr("");
-    let ns, mkt, lowError;
     try {
       const results = await Promise.all(TFS.map((tf) => fetchKlines(symbol, tf)));
-      ns = {};
+      const ns = {};
       TFS.forEach((tf, i) => { ns[tf] = buildSnap(results[i], tf === "15m" ? livePrice : null); });
       const [book, funding] = await Promise.all([fetchBookTicker(symbol), fetchFunding(symbol)]);
-      mkt = { book, funding };
-      lowError = buildLowErrorDecision(ns, mkt);
+      const mkt = { book, funding };
+      const lowError = buildLowErrorDecision(ns, mkt);
+      snapsRef.current = ns;
+      rulePredRef.current = lowError;
       setSnaps(ns);
       setCandles(results[2]);
       setMarket(mkt);
@@ -534,15 +535,18 @@ export default function App() {
         : lowError);
     } catch (e) {
       setErr(e.message || "Unknown error");
+    } finally {
       setLoading(false);
-      runningRef.current = false;
-      return;
+      loadingRef.current = false;
     }
-    setLoading(false);
+  }, [symbol, livePrice]);
 
-    // Auto-run AI immediately after data loads
+  // ── RUN AI AGENTS (uses latest snaps from ref) ──────────────────
+  const runAgents = useCallback(async () => {
+    const ns = snapsRef.current;
+    const lowError = rulePredRef.current;
     const s15 = ns["15m"];
-    if (!s15 || !lowError) { runningRef.current = false; return; }
+    if (!s15 || !lowError || running) return;
     setRunning(true);
     setAgSt({ technical: "loading", fundamental: "idle", synthesis: "idle" });
     setAgOut({ technical: "", fundamental: "", synthesis: "" });
@@ -550,8 +554,8 @@ export default function App() {
     try {
       if (!apiKey.trim()) {
         setAgOut({
-          technical: "No OpenRouter API key entered. Add your key in the AI Settings panel above.",
-          fundamental: "Rule-based engine is active. Indicators above are live.",
+          technical: "No OpenRouter API key. Open ⚙ AI Settings below and paste your key from openrouter.ai/keys",
+          fundamental: "Rule-based engine is active. All indicators above are live from Binance.",
           synthesis: lowError.reason,
         });
         setAgSt({ technical: "done", fundamental: "done", synthesis: "done" });
@@ -569,34 +573,48 @@ export default function App() {
       const synth = await askAI(apiKey, model, `Return final educational signal. If rule signal WAIT, direction must be NEUTRAL. End with JSON block exactly: {"direction":"LONG","confidence":70,"risk":"MEDIUM","reasoning":"one sentence"}\n${baseText}\nTechnical:${tech}\nMacro:${fund}`);
       setAgOut((a) => ({ ...a, synthesis: synth }));
       const json = extractJsonBlock(synth);
-      let parsed = json ? JSON.parse(json) : null;
+      let parsed = null;
+      try { parsed = json ? JSON.parse(json) : null; } catch (_) { parsed = null; }
       if (!parsed) parsed = lowError.direction === "WAIT"
         ? { direction: "NEUTRAL", confidence: lowError.confidence, risk: lowError.risk, reasoning: lowError.reason }
         : { ...lowError, reasoning: lowError.reason };
       if (lowError.direction === "WAIT") parsed = { ...parsed, direction: "NEUTRAL", confidence: Math.min(parsed.confidence || 40, 45), risk: "HIGH", reasoning: lowError.reason };
+      // ── FINAL SIGNAL comes from Agent 03 Synthesis JSON output ──
       setPred(parsed);
       setAgSt({ technical: "done", fundamental: "done", synthesis: "done" });
     } catch (e) {
       const msg = String(e.message || e);
-      setAgOut((a) => ({ ...a, synthesis: "AI error: " + msg + "\nUsing rule-based signal instead." }));
+      setAgOut((a) => ({ ...a, synthesis: "AI error: " + msg + "\nRule-based signal used instead." }));
       setAgSt({ technical: "done", fundamental: "done", synthesis: "done" });
-      setPred(lowError.direction === "WAIT"
-        ? { direction: "NEUTRAL", confidence: lowError.confidence, risk: lowError.risk, reasoning: lowError.reason }
-        : { ...lowError, reasoning: lowError.reason });
+      const lowErr = rulePredRef.current;
+      if (lowErr) setPred(lowErr.direction === "WAIT"
+        ? { direction: "NEUTRAL", confidence: lowErr.confidence, risk: lowErr.risk, reasoning: lowErr.reason }
+        : { ...lowErr, reasoning: lowErr.reason });
     } finally {
       setRunning(false);
-      runningRef.current = false;
     }
-  }, [symbol, livePrice]);
+  }, [symbol, apiKey, model, running]);
 
-  // Run on mount and when symbol changes
-  useEffect(() => { loadAndAnalyze(); }, [symbol]);
+  // ── LIVE PRICE → update 15m snap in real time ───────────────────
+  useEffect(() => {
+    if (!livePrice || !snapsRef.current["15m"]) return;
+    const prev = snapsRef.current["15m"];
+    // Only re-build snap if price moved more than 0.001%
+    if (Math.abs(livePrice - prev.price) / prev.price < 0.00001) return;
+    const updatedSnap = { ...prev, price: livePrice };
+    const ns = { ...snapsRef.current, "15m": updatedSnap };
+    snapsRef.current = ns;
+    setSnaps({ ...ns });
+  }, [livePrice]);
 
-  // Auto-refresh every 30s with countdown timer
+  // ── INIT: load on mount and symbol change ───────────────────────
+  useEffect(() => { loadData(); }, [symbol]);
+
+  // ── AUTO-REFRESH candle data every 30s ─────────────────────────
   useEffect(() => {
     setNextRefresh(REFRESH_INTERVAL / 1000);
     autoRef.current = setInterval(() => {
-      loadAndAnalyze();
+      loadData();
       setNextRefresh(REFRESH_INTERVAL / 1000);
     }, REFRESH_INTERVAL);
     countdownRef.current = setInterval(() => {
@@ -606,7 +624,7 @@ export default function App() {
       clearInterval(autoRef.current);
       clearInterval(countdownRef.current);
     };
-  }, [loadAndAnalyze]);
+  }, [loadData]);
 
   const s15 = snaps["15m"];
   const scores = TFS.map((tf) => snaps[tf]?.score ?? 0);
@@ -624,10 +642,10 @@ export default function App() {
         <div>
           <div style={{ fontSize: 21, fontWeight: 900, fontFamily: "monospace" }}>
             <span style={{ color: t.blue }}>SCALP</span><span style={{ color: t.faint }}>.</span><span style={{ color: t.purple }}>AI</span>
-            <span style={{ color: t.faint, fontSize: 10, marginLeft: 7 }}>LIVE MTF • AUTO</span>
+            <span style={{ color: t.faint, fontSize: 10, marginLeft: 7 }}>LIVE MTF</span>
           </div>
           <div style={{ color: t.faint, fontSize: 9, fontFamily: "monospace" }}>
-            {loading ? "⟳ loading..." : running ? "⟳ AI analyzing..." : `next refresh in ${nextRefresh}s`}
+            {loading ? "⟳ fetching data..." : running ? "⟳ AI analyzing..." : `candles refresh in ${nextRefresh}s • price is live`}
           </div>
         </div>
         <div style={{ display: "flex", gap: 5 }}>
@@ -635,11 +653,11 @@ export default function App() {
         </div>
       </div>
 
-      {/* TOP ROW: LIVE PRICE + RULE SIGNAL + CONTROLS */}
+      {/* TOP PANEL: LIVE PRICE + RULE SIGNAL + CONTROLS */}
       <div style={{ background: t.panel, border: `1px solid ${t.border}`, borderRadius: 14, padding: 12, marginBottom: 12 }}>
         <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8, marginBottom: 10 }}>
-          <Cell t={t} label="LIVE PRICE" value={`$${fmt(livePrice || s15?.price, 2)}`} color={liveStatus === "live" ? t.green : t.yellow} sub={liveStatus} tip="Live price via Binance Futures WebSocket. Updates every trade tick." />
-          <Cell t={t} label="RULE SIGNAL" value={rulePred?.direction || "WAIT"} color={directionColor(rulePred?.direction)} sub={rulePred ? `${rulePred.confidence}% • ${rulePred.risk}` : "loading..."} tip="Low-error filter. Blocks trades when alignment, spread, volume, ATR, or funding fail." />
+          <Cell t={t} label="LIVE PRICE" value={`$${fmt(livePrice || s15?.price, 2)}`} color={liveStatus === "live" ? t.green : t.yellow} sub={liveStatus} tip="Live price via Binance Futures WebSocket — updates on every trade tick, not on a timer." />
+          <Cell t={t} label="RULE SIGNAL" value={rulePred?.direction || "WAIT"} color={directionColor(rulePred?.direction)} sub={rulePred ? `${rulePred.confidence}% conf • ${rulePred.risk} risk` : "loading..."} tip="Deterministic gate: checks spread, ATR, volume, EMA alignment, VWAP, and funding before allowing a trade." />
         </div>
         <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "flex-end" }}>
           <div>
@@ -648,9 +666,16 @@ export default function App() {
               {PAIRS.map((p) => <option key={p}>{p}</option>)}
             </select>
           </div>
-          <LabeledInput t={t} label="Account USD" value={accountUsd} onChange={setAccountUsd} width={110} tip="Your account balance. Used only to calculate position size and margin." />
-          <LabeledInput t={t} label="Risk %" value={riskPct} onChange={setRiskPct} width={85} step="0.1" tip="% of account to risk per trade if stop is hit. 0.5 = 0.5% loss max." />
-          <LabeledInput t={t} label="Leverage" value={leverage} onChange={setLeverage} width={80} step="1" tip="Leverage for margin calculation only. Does not execute trades." />
+          <LabeledInput t={t} label="Account USD" value={accountUsd} onChange={setAccountUsd} width={110} tip="Your total account balance in USD. Used only for position size math." />
+          <LabeledInput t={t} label="Risk %" value={riskPct} onChange={setRiskPct} width={80} step="0.1" tip="Max % of account to lose if stop is hit. Example: 0.5 = risk $0.50 per $100." />
+          <LabeledInput t={t} label="Leverage" value={leverage} onChange={setLeverage} width={75} step="1" tip="Leverage multiplier. Used to estimate required margin only." />
+          <button
+            onClick={runAgents}
+            disabled={running || !s15}
+            style={{ ...btn, background: running ? t.card : `linear-gradient(135deg, ${t.blue}, ${t.purple})`, color: running ? t.muted : "#fff", border: "none", fontWeight: 700, padding: "8px 16px", marginLeft: "auto" }}
+          >
+            {running ? "⟳ ANALYZING..." : apiKey ? "⚡ ANALYZE AI" : "⚡ ANALYZE"}
+          </button>
         </div>
       </div>
 
@@ -658,7 +683,7 @@ export default function App() {
 
       {/* TIMEFRAME CONFLUENCE */}
       {Object.keys(snaps).length > 0 && <div style={{ marginBottom: 12 }}>
-        <div style={{ color: t.faint, fontSize: 9, fontFamily: "monospace", letterSpacing: 2, marginBottom: 6 }}>TIMEFRAME CONFLUENCE • {aligned ? "ALL ALIGNED" : "MIXED SIGNALS"}</div>
+        <div style={{ color: t.faint, fontSize: 9, fontFamily: "monospace", letterSpacing: 2, marginBottom: 6 }}>TIMEFRAME CONFLUENCE • {aligned ? "✓ ALL ALIGNED" : "⚡ MIXED SIGNALS"}</div>
         <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
           {TFS.map((tf) => <TFCard key={tf} t={t} tf={tf} snap={snaps[tf]} />)}
           <div style={{ flex: 2, minWidth: 120, background: t.panel, border: `1px solid ${aligned ? t.green + "55" : t.yellow + "55"}`, borderRadius: 10, padding: 10 }}>
@@ -673,11 +698,11 @@ export default function App() {
       {rulePred && market && s15 && <div style={{ background: t.panel, border: `1px solid ${directionColor(rulePred.direction)}55`, borderRadius: 13, padding: 12, marginBottom: 12 }}>
         <div style={{ color: t.faint, fontSize: 9, fontFamily: "monospace", letterSpacing: 2, marginBottom: 8 }}>LOW-ERROR SCALPING GATE</div>
         <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(120px, 1fr))", gap: 6, marginBottom: 8 }}>
-          <Cell t={t} label="SPREAD" value={rulePred.spreadPct.toFixed(4) + "%"} color={rulePred.spreadPct <= 0.025 ? t.green : t.red} tip="Bid/ask spread as % of price. Must be below 0.025% for valid scalp." />
-          <Cell t={t} label="ATR %" value={rulePred.atrPct.toFixed(3) + "%"} color={rulePred.atrPct < 0.9 ? t.green : t.red} tip="ATR as % of price. Too high = wick risk. Too low = can't cover fees." />
-          <Cell t={t} label="FUNDING" value={(rulePred.fundingRate * 100).toFixed(4) + "%"} color={Math.abs(rulePred.fundingRate) < 0.0005 ? t.green : t.yellow} tip="Futures funding rate. High absolute value distorts scalp risk." />
-          <Cell t={t} label="BID" value={"$" + fmt(rulePred.bid)} color={t.muted} tip="Best bid price on Binance Futures order book." />
-          <Cell t={t} label="ASK" value={"$" + fmt(rulePred.ask)} color={t.muted} tip="Best ask price on Binance Futures order book." />
+          <Cell t={t} label="SPREAD" value={rulePred.spreadPct.toFixed(4) + "%"} color={rulePred.spreadPct <= 0.025 ? t.green : t.red} tip="Bid/ask spread as % of mid price. Must be ≤0.025% for a valid scalp — wider spread eats profit." />
+          <Cell t={t} label="ATR %" value={rulePred.atrPct.toFixed(3) + "%"} color={rulePred.atrPct < 0.9 ? t.green : t.red} tip="ATR as % of price. Too high = wick risk. Too low = move won't cover fees." />
+          <Cell t={t} label="FUNDING" value={(rulePred.fundingRate * 100).toFixed(4) + "%"} color={Math.abs(rulePred.fundingRate) < 0.0005 ? t.green : t.yellow} tip="Futures funding rate. High absolute funding biases the market and adds hidden cost." />
+          <Cell t={t} label="BID" value={"$" + fmt(rulePred.bid)} color={t.muted} tip="Best bid on Binance Futures order book — price buyers are willing to pay." />
+          <Cell t={t} label="ASK" value={"$" + fmt(rulePred.ask)} color={t.muted} tip="Best ask on Binance Futures order book — price sellers are asking." />
         </div>
         <div style={{ background: t.card, borderRadius: 9, padding: 10, color: t.muted, fontSize: 12, lineHeight: 1.6 }}>{rulePred.reason}</div>
       </div>}
@@ -695,20 +720,20 @@ export default function App() {
 
       {/* 15m INDICATORS */}
       {s15 && <div style={{ marginBottom: 12 }}>
-        <div style={{ color: t.faint, fontSize: 9, fontFamily: "monospace", letterSpacing: 2, marginBottom: 6 }}>15m INDICATORS</div>
+        <div style={{ color: t.faint, fontSize: 9, fontFamily: "monospace", letterSpacing: 2, marginBottom: 6 }}>15m INDICATORS • price updates live</div>
         <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(112px, 1fr))", gap: 6 }}>
-          <Cell t={t} label="PRICE" value={"$" + fmt(s15.price)} color={t.text} tip="Last candle close price from 15m chart." />
-          <Cell t={t} label="EMA 7" value={"$" + fmt(s15.ema7)} color={s15.price > s15.ema7 ? t.green : t.red} tip="7-period EMA. Green = price above (bullish short-term)." />
-          <Cell t={t} label="EMA 25" value={"$" + fmt(s15.ema25)} color={s15.price > s15.ema25 ? t.green : t.red} tip="25-period EMA. Green = price above (bullish medium-term)." />
-          <Cell t={t} label="EMA 99" value={"$" + fmt(s15.ema99)} color={s15.price > s15.ema99 ? t.green : t.red} tip="99-period EMA. Green = price above (bullish long-term trend)." />
-          <Cell t={t} label="VWAP" value={"$" + fmt(s15.vwap)} color={s15.price > s15.vwap ? t.green : t.red} sub={s15.vsV + " VWAP"} tip="Volume-weighted average price. Price above = bullish bias." />
+          <Cell t={t} label="LIVE PRICE" value={"$" + fmt(livePrice || s15.price)} color={liveStatus === "live" ? t.green : t.text} tip="Live WebSocket price — ticks on every Binance trade." />
+          <Cell t={t} label="EMA 7" value={"$" + fmt(s15.ema7)} color={s15.price > s15.ema7 ? t.green : t.red} tip="7-period EMA. Green = price above = short-term bullish." />
+          <Cell t={t} label="EMA 25" value={"$" + fmt(s15.ema25)} color={s15.price > s15.ema25 ? t.green : t.red} tip="25-period EMA. Green = price above = medium-term bullish." />
+          <Cell t={t} label="EMA 99" value={"$" + fmt(s15.ema99)} color={s15.price > s15.ema99 ? t.green : t.red} tip="99-period EMA. Green = price above = long-term trend is up." />
+          <Cell t={t} label="VWAP" value={"$" + fmt(s15.vwap)} color={s15.price > s15.vwap ? t.green : t.red} sub={s15.vsV + " VWAP"} tip="Volume-weighted avg price. Price above = institutional buy bias." />
           <Cell t={t} label="STOCH K" value={fmt(s15.stK, 1)} color={s15.stK < 20 ? t.green : s15.stK > 80 ? t.red : t.muted} sub={"D: " + fmt(s15.stD, 1)} tip="Stochastic RSI K line. Below 20 = oversold. Above 80 = overbought." />
-          <Cell t={t} label="ATR(14)" value={"$" + fmt(s15.atr, 3)} color={t.muted} tip="Average True Range over 14 periods. Used for stop loss and TP calculation." />
-          <Cell t={t} label="VOL RATIO" value={s15.volR.toFixed(2) + "x"} color={s15.volR > 1.5 ? t.green : s15.volR < 0.7 ? t.red : t.muted} sub={s15.volS} tip="Current volume vs 20-bar average. Above 1.5x = strong volume confirmation." />
-          <Cell t={t} label="SCORE" value={(s15.score > 0 ? "+" : "") + s15.score + "/10"} color={s15.score >= 4 ? t.green : s15.score <= -4 ? t.red : t.yellow} tip="Combined signal score: EMA alignment, VWAP, StochRSI, volume, pattern." />
-          <Cell t={t} label="PATTERN" value={s15.pat} color={t.muted} tip="Last detected candlestick pattern (e.g. Hammer, Doji, Engulfing)." />
-          <Cell t={t} label="SUPPORT" value={"$" + fmt(s15.loR)} color={t.blue} tip="Lowest low of last 30 candles. Key support level." />
-          <Cell t={t} label="RESIST" value={"$" + fmt(s15.hiR)} color={t.red} tip="Highest high of last 30 candles. Key resistance level." />
+          <Cell t={t} label="ATR(14)" value={"$" + fmt(s15.atr, 3)} color={t.muted} tip="Average True Range (14 bars). Used to set stop loss and take profit distances." />
+          <Cell t={t} label="VOL RATIO" value={s15.volR.toFixed(2) + "x"} color={s15.volR > 1.5 ? t.green : s15.volR < 0.7 ? t.red : t.muted} sub={s15.volS} tip="Current bar volume vs 20-bar avg. >1.5x = strong confirmation. <0.7x = weak move." />
+          <Cell t={t} label="SCORE" value={(s15.score > 0 ? "+" : "") + s15.score + "/10"} color={s15.score >= 4 ? t.green : s15.score <= -4 ? t.red : t.yellow} tip="Composite signal score from EMA ribbon, VWAP, StochRSI, volume, and candle pattern." />
+          <Cell t={t} label="PATTERN" value={s15.pat} color={t.muted} tip="Candlestick pattern detected on last 3 candles. Examples: Hammer, Doji, Engulfing." />
+          <Cell t={t} label="SUPPORT" value={"$" + fmt(s15.loR)} color={t.blue} tip="Lowest low of last 30 candles = nearest support zone." />
+          <Cell t={t} label="RESIST" value={"$" + fmt(s15.hiR)} color={t.red} tip="Highest high of last 30 candles = nearest resistance zone." />
         </div>
       </div>}
 
@@ -728,7 +753,7 @@ export default function App() {
               style={{ width: "100%", background: t.card, border: `1px solid ${apiKey ? t.green + "88" : t.border}`, borderRadius: 8, color: t.text, padding: "8px 10px", fontSize: 12, fontFamily: "monospace" }}
             />
             <div style={{ color: t.faint, fontSize: 9, marginTop: 4 }}>
-              Get a free key at <span style={{ color: t.blue }}>openrouter.ai/keys</span> — saved automatically
+              Free key at <span style={{ color: t.blue }}>openrouter.ai/keys</span> — saved to browser automatically
             </div>
           </div>
           <div>
@@ -741,12 +766,12 @@ export default function App() {
               {MODELS.map((m) => <option key={m.id} value={m.id}>{m.label}</option>)}
             </select>
             <div style={{ color: t.faint, fontSize: 9, marginTop: 4 }}>
-              🆓 = free tier &nbsp;⚡ = fast &nbsp;🧠 = balanced &nbsp;🔮 = most capable &nbsp;🌐 = web search
+              🆓 free &nbsp;⚡ fast &nbsp;🧠 balanced &nbsp;🔮 most powerful &nbsp;🌐 web-connected
             </div>
           </div>
           <button
             onClick={() => { localStorage.removeItem("scalp_or_key"); setApiKey(""); }}
-            style={{ background: "transparent", border: `1px solid ${t.red}55`, borderRadius: 8, color: t.red, padding: "6px 12px", fontSize: 11, fontFamily: "monospace", cursor: "pointer" }}
+            style={{ background: "transparent", border: `1px solid ${t.red}44`, borderRadius: 8, color: t.red, padding: "6px 12px", fontSize: 11, fontFamily: "monospace", cursor: "pointer" }}
           >
             🗑 Clear saved API key
           </button>
@@ -754,14 +779,40 @@ export default function App() {
       </details>
 
       {/* AI AGENT OUTPUT */}
-      <div style={{ color: t.faint, fontSize: 9, fontFamily: "monospace", letterSpacing: 2, margin: "12px 0 6px" }}>
-        AI AGENT OUTPUT • {MODELS.find(m => m.id === model)?.label || model}
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", margin: "12px 0 6px" }}>
+        <div style={{ color: t.faint, fontSize: 9, fontFamily: "monospace", letterSpacing: 2 }}>AI AGENT PIPELINE</div>
+        <div style={{ color: t.muted, fontSize: 9, fontFamily: "monospace" }}>{MODELS.find(m => m.id === model)?.label || model}</div>
       </div>
+
+      {/* Pipeline flow: Agent01 → Agent02 → Agent03 → FINAL SIGNAL */}
+      <div style={{ display: "flex", alignItems: "center", gap: 4, marginBottom: 8, flexWrap: "wrap" }}>
+        {[
+          { label: "01 TECHNICAL", color: t.blue, st: agSt.technical },
+          { label: "02 FUNDAMENTAL", color: t.green, st: agSt.fundamental },
+          { label: "03 SYNTHESIS", color: t.purple, st: agSt.synthesis },
+          { label: "FINAL SIGNAL", color: pred ? (pred.direction === "LONG" ? t.green : pred.direction === "SHORT" ? t.red : t.yellow) : t.faint, st: pred ? "done" : "idle" },
+        ].map((step, i) => <React.Fragment key={step.label}>
+          {i > 0 && <div style={{ color: t.faint, fontSize: 14, fontFamily: "monospace" }}>→</div>}
+          <div style={{
+            padding: "3px 8px", borderRadius: 6, fontSize: 9, fontFamily: "monospace", fontWeight: 700,
+            background: step.st === "done" ? step.color + "22" : step.st === "loading" ? step.color + "11" : t.card,
+            border: `1px solid ${step.st === "done" ? step.color + "88" : step.st === "loading" ? step.color + "44" : t.border}`,
+            color: step.st === "done" ? step.color : step.st === "loading" ? step.color + "99" : t.faint,
+            animation: step.st === "loading" ? "pulse 1s infinite" : "none",
+          }}>{step.label}</div>
+        </React.Fragment>)}
+      </div>
+
       <div style={{ display: "flex", flexDirection: "column", gap: 8, marginBottom: 12 }}>
         <AgentBox t={t} id="technical" status={agSt.technical} output={agOut.technical} />
         <AgentBox t={t} id="fundamental" status={agSt.fundamental} output={agOut.fundamental} />
         <AgentBox t={t} id="synthesis" status={agSt.synthesis} output={agOut.synthesis} />
       </div>
+
+      {/* Arrow pointing down to final signal */}
+      {agSt.synthesis === "done" && pred && <div style={{ textAlign: "center", color: t.faint, fontSize: 11, fontFamily: "monospace", marginBottom: 6 }}>
+        ↓ Agent 03 Synthesis output parsed into FINAL SIGNAL below ↓
+      </div>}
 
       <SignalBox t={t} pred={pred} snap={s15} accountUsd={accountUsd} riskPct={riskPct} leverage={leverage} />
       <div style={{ textAlign: "center", marginTop: 16, color: t.faint, fontSize: 9, fontFamily: "monospace" }}>
